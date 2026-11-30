@@ -1,0 +1,41 @@
+# crewdesk API with PostgreSQL. From the repository root:
+#   API_TOKEN=$(openssl rand -hex 24) docker compose -f apps/crewdesk-api/docker-compose.yml up --build
+# Then open http://127.0.0.1:8787/docs. Change POSTGRES_PASSWORD before you use it for real data.
+
+name: crewdesk
+
+services:
+  crewdesk-db:
+    image: docker.io/library/postgres:17-alpine
+    environment:
+      POSTGRES_USER: crewdesk
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-crewdesk-local}
+      POSTGRES_DB: crewdesk
+    volumes:
+      - crewdesk-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U crewdesk -d crewdesk"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  crewdesk-api:
+    # Prebuilt image: ghcr.io/donnie3237/crewdesk:latest. `--build` builds it from this checkout.
+    image: ghcr.io/donnie3237/crewdesk:latest
+    build:
+      context: ../..
+      dockerfile: apps/crewdesk-api/Dockerfile
+    depends_on:
+      crewdesk-db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://crewdesk:${POSTGRES_PASSWORD:-crewdesk-local}@crewdesk-db:5432/crewdesk
+      API_TOKEN: ${API_TOKEN:-}
+      CORS_ORIGIN: ${CORS_ORIGIN:-}
+    ports:
+      - "127.0.0.1:8787:8787"
+    restart: unless-stopped
+
+volumes:
+  crewdesk-db:

@@ -1,0 +1,124 @@
+# Tests the crewdesk API (apps/crewdesk-api) against PostgreSQL, then builds its image and pushes it
+# to ghcr.io/<owner>/crewdesk. Runs when a crewdesk release is published or a `crewdesk-v*` tag is
+# pushed, and by hand: a manual run with `tag` builds that existing release tag (also one made before
+# this workflow existed), and without `tag` builds the chosen branch as `sha-<short sha>`. The `crewdesk-v` prefix keeps these tags apart from the desktop app's `v*.*.*`
+# release tags, so a crewdesk release never starts the desktop release workflows.
+name: crewdesk image
+
+on:
+  release:
+    types: [published]
+  push:
+    tags:
+      - "crewdesk-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing crewdesk-v* tag to build, such as crewdesk-v0.1.0. Empty builds the selected branch.
+        type: string
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: crewdesk-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/crewdesk
+  # The tag being released: the manual input, else the pushed or released tag (else the branch).
+  RELEASE_REF: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  test:
+    # A release of some other part of the repository is not a crewdesk release.
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'crewdesk-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: crewdesk
+          POSTGRES_PASSWORD: crewdesk
+          POSTGRES_DB: crewdesk
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U crewdesk" --health-interval 5s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Typecheck
+        run: bun run --cwd apps/crewdesk-api typecheck
+      - name: Lint
+        run: bunx biome check apps/crewdesk-api
+      - name: Test (SQLite and PostgreSQL)
+        run: bun run --cwd apps/crewdesk-api test
+        env:
+          TEST_DATABASE_URL: postgres://crewdesk:crewdesk@127.0.0.1:5432/crewdesk
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          # crewdesk-v1.2.3 -> 1.2.3, 1.2 and latest; a build of a pushed ref also gets sha-<short sha>.
+          tags: |
+            type=match,pattern=^crewdesk-v(\d+\.\d+\.\d+.*)$,group=1,value=${{ env.RELEASE_REF }}
+            type=match,pattern=^crewdesk-v(\d+\.\d+)\.\d+$,group=1,value=${{ env.RELEASE_REF }}
+            type=raw,value=latest,enable=${{ startsWith(env.RELEASE_REF, 'crewdesk-v') && !contains(env.RELEASE_REF, '-rc') && !contains(env.RELEASE_REF, '-beta') && !contains(env.RELEASE_REF, '-alpha') }}
+            type=sha,format=short,enable=${{ !inputs.tag }}
+          labels: |
+            org.opencontainers.image.title=crewdesk
+            org.opencontainers.image.description=REST API for OpenBot agents, tasks, queues, channels and file metadata
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/crewdesk-api/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+      - name: Summary
+        run: |
+          {
+            echo "### crewdesk image"
+            echo ""
+            echo "Digest: \`${DIGEST}\`"
+            echo ""
+            echo '```'
+            echo "${TAGS}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}

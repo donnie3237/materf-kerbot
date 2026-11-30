@@ -155,6 +155,17 @@
         "vite": "catalog:",
       },
     },
+    "apps/crewdesk-api": {
+      "name": "@openbot/crewdesk-api",
+      "version": "0.1.0",
+      "dependencies": {
+        "zod": "catalog:",
+      },
+      "devDependencies": {
+        "@types/bun": "1.4.4",
+        "typescript": "catalog:",
+      },
+    },
     "apps/mobile": {
       "name": "@openbot/mobile",
       "version": "1.4.15",
@@ -1244,6 +1255,8 @@
     "@openbot/browser-extension": ["@openbot/browser-extension@workspace:apps/browser-extension"],
 
     "@openbot/contracts": ["@openbot/contracts@workspace:packages/contracts"],
+
+    "@openbot/crewdesk-api": ["@openbot/crewdesk-api@workspace:apps/crewdesk-api"],
 
     "@openbot/i18n": ["@openbot/i18n@workspace:packages/i18n"],
 

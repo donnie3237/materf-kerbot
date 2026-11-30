@@ -1,0 +1,877 @@
+openapi: 3.1.0
+info:
+  title: crewdesk API
+  version: 0.1.0
+  summary: crewdesk — REST API for OpenBot agents, tasks, queues, channels and file metadata.
+  description: |
+    crewdesk is a versioned HTTP API over the core OpenBot data model: agents (AI teammates), their tasks and
+    FIFO message queues, agent-to-agent messages, shared channels with their messages and tasks, and
+    attachment (file) metadata. It stores data in PostgreSQL when `DATABASE_URL` is set, and in a
+    local SQLite file otherwise.
+
+    * Every error has the shape `{ "error": { "code", "message", "details"? } }`.
+    * When `API_TOKEN` is set, every `/api/*` route needs `Authorization: Bearer <token>`.
+      `/healthz`, `/openapi.yaml` and `/docs` stay open.
+    * Ids are UUIDv7 strings unless a client supplies its own on create. Lists return
+      `{ "data": [...], "nextCursor": string | null }`; pass `cursor=<nextCursor>` for the next page.
+    * Timestamps are ISO-8601 strings in UTC.
+  license:
+    name: PolyForm Noncommercial 1.0.0
+    url: https://polyformproject.org/licenses/noncommercial/1.0.0
+servers:
+  - url: http://127.0.0.1:8787
+    description: Local default
+security:
+  - bearerAuth: []
+tags:
+  - name: Service
+    description: Health, spec, docs and counts.
+  - name: Agents
+    description: Persistent AI teammates (Codex, Claude, Grok...).
+  - name: Agent tasks
+    description: Tasks an agent works on, each with its own outcome.
+  - name: Messages and queues
+    description: Agent-to-agent and user messages, delivered through per-agent FIFO queues.
+  - name: Channels
+    description: Shared multi-agent chats with members, messages and delegated tasks.
+  - name: Attachments
+    description: File metadata (the files stay where they are).
+
+paths:
+  /healthz:
+    get:
+      operationId: getHealth
+      tags: [Service]
+      summary: Liveness and database check
+      security: []
+      responses:
+        "200":
+          description: The API and its database answer.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+              example:
+                status: ok
+                database: { dialect: postgres, reachable: true, latencyMs: 0.8, schemaVersion: 1 }
+                uptimeSeconds: 42
+        "503":
+          description: The database does not answer.
+          content:
+            application/json:
+              example: { status: error, database: { dialect: postgres, reachable: false } }
+  /openapi.yaml:
+    get:
+      operationId: getOpenApi
+      tags: [Service]
+      summary: This OpenAPI document
+      security: []
+      responses:
+        "200": { description: "The spec, as YAML." }
+  /docs:
+    get:
+      operationId: getDocs
+      tags: [Service]
+      summary: Interactive documentation (Redoc)
+      security: []
+      responses:
+        "200": { description: "An HTML page." }
+  /api/v1/stats:
+    get:
+      operationId: getStats
+      tags: [Service]
+      summary: Row counts per table
+      responses:
+        "200":
+          description: Counts.
+          content:
+            application/json:
+              example: { agents: 3, agent_tasks: 1, messages: 12, channels: 1, channel_messages: 40, channel_tasks: 2, attachments: 0 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/agents:
+    get:
+      operationId: listAgents
+      tags: [Agents]
+      summary: List agents
+      parameters:
+        - $ref: "#/components/parameters/limit"
+        - $ref: "#/components/parameters/cursor"
+        - { name: archived, in: query, schema: { type: string, enum: ["false", "true", "all"], default: "false" } }
+        - { name: provider, in: query, schema: { $ref: "#/components/schemas/ProviderId" } }
+      responses:
+        "200":
+          description: A page of agents.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AgentPage" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      operationId: createAgent
+      tags: [Agents]
+      summary: Create an agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AgentCreate" }
+            example: { name: Ada, provider: claude, model: claude-opus-5, title: Reviewer, workspacePath: /home/me/Agents/Ada }
+      responses:
+        "201":
+          description: The new agent.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Agent" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/v1/agents/{agentId}:
+    parameters: [{ $ref: "#/components/parameters/agentId" }]
+    get:
+      operationId: getAgent
+      tags: [Agents]
+      summary: Get an agent
+      responses:
+        "200": { description: "The agent.", content: { application/json: { schema: { $ref: "#/components/schemas/Agent" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      operationId: updateAgent
+      tags: [Agents]
+      summary: Update an agent
+      description: Send only the fields to change. `archived` hides the agent from the default list.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AgentUpdate" }
+            example: { title: Lead reviewer, archived: false }
+      responses:
+        "200": { description: "The updated agent.", content: { application/json: { schema: { $ref: "#/components/schemas/Agent" } } } }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+    delete:
+      operationId: deleteAgent
+      tags: [Agents]
+      summary: Delete an agent
+      description: Also deletes its tasks, queued messages and channel memberships.
+      responses:
+        "204": { description: "Deleted." }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agents/{agentId}/tasks:
+    parameters: [{ $ref: "#/components/parameters/agentId" }]
+    get:
+      operationId: listAgentTasks
+      tags: [Agent tasks]
+      summary: List an agent's tasks
+      parameters:
+        - $ref: "#/components/parameters/limit"
+        - $ref: "#/components/parameters/cursor"
+        - { name: open, in: query, schema: { type: string, enum: ["all", "true", "false"], default: all } }
+      responses:
+        "200": { description: "A page of tasks.", content: { application/json: { schema: { $ref: "#/components/schemas/AgentTaskPage" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      operationId: createAgentTask
+      tags: [Agent tasks]
+      summary: Start a task for an agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AgentTaskCreate" }
+            example: { title: Fix the failing build, origin: user }
+      responses:
+        "201": { description: "The new task.", content: { application/json: { schema: { $ref: "#/components/schemas/AgentTask" } } } }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/tasks/{taskId}:
+    parameters: [{ $ref: "#/components/parameters/taskId" }]
+    get:
+      operationId: getAgentTask
+      tags: [Agent tasks]
+      summary: Get a task
+      responses:
+        "200": { description: "The task.", content: { application/json: { schema: { $ref: "#/components/schemas/AgentTask" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      operationId: updateAgentTask
+      tags: [Agent tasks]
+      summary: Update an open task
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AgentTaskUpdate" }
+            example: { outcome: completed }
+      responses:
+        "200": { description: "The task.", content: { application/json: { schema: { $ref: "#/components/schemas/AgentTask" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+    delete:
+      operationId: deleteAgentTask
+      tags: [Agent tasks]
+      summary: Delete a task
+      responses:
+        "204": { description: "Deleted." }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/tasks/{taskId}/close:
+    parameters: [{ $ref: "#/components/parameters/taskId" }]
+    post:
+      operationId: closeAgentTask
+      tags: [Agent tasks]
+      summary: Close a task
+      description: A closed task takes no more messages or changes.
+      responses:
+        "200": { description: "The closed task.", content: { application/json: { schema: { $ref: "#/components/schemas/AgentTask" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/messages:
+    post:
+      operationId: sendMessage
+      tags: [Messages and queues]
+      summary: Send a message to one or more agents
+      description: |
+        Queues one message per recipient, all in one transaction: if any recipient, the sender, the
+        task or the replied-to message does not exist, nothing is queued.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MessageSend" }
+            example:
+              recipientAgentIds: [0193a9b2-6f1e-7c3d-9a51-2c0f8e7d4b10]
+              senderKind: agent
+              senderAgentId: 0193a9b2-1111-7c3d-9a51-2c0f8e7d4b10
+              text: Please review PR 42.
+      responses:
+        "201":
+          description: The queued messages, one per recipient.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Message" } }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/v1/messages/{messageId}:
+    parameters: [{ name: messageId, in: path, required: true, schema: { type: string } }]
+    get:
+      operationId: getMessage
+      tags: [Messages and queues]
+      summary: Get a message
+      responses:
+        "200": { description: "The message.", content: { application/json: { schema: { $ref: "#/components/schemas/Message" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      operationId: updateMessageStatus
+      tags: [Messages and queues]
+      summary: Move a message to its next status
+      description: |
+        Allowed moves: queued → delivered | cancelled | failed; delivered → completed | failed |
+        cancelled. Completed, failed and cancelled are final. Any other move answers 409.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MessageStatusUpdate" }
+            example: { status: completed }
+      responses:
+        "200": { description: "The message.", content: { application/json: { schema: { $ref: "#/components/schemas/Message" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/v1/agents/{agentId}/messages:
+    parameters: [{ $ref: "#/components/parameters/agentId" }]
+    get:
+      operationId: listAgentMessages
+      tags: [Messages and queues]
+      summary: List messages sent to an agent
+      parameters:
+        - $ref: "#/components/parameters/limit"
+        - $ref: "#/components/parameters/cursor"
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/MessageStatus" } }
+      responses:
+        "200": { description: "A page of messages.", content: { application/json: { schema: { $ref: "#/components/schemas/MessagePage" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/agents/{agentId}/queue:
+    parameters: [{ $ref: "#/components/parameters/agentId" }]
+    get:
+      operationId: getQueue
+      tags: [Messages and queues]
+      summary: Queue state of an agent
+      responses:
+        "200": { description: "The queue state.", content: { application/json: { schema: { $ref: "#/components/schemas/QueueState" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/agents/{agentId}/queue/pause:
+    parameters: [{ $ref: "#/components/parameters/agentId" }]
+    post:
+      operationId: pauseQueue
+      tags: [Messages and queues]
+      summary: Pause the agent's queue
+      description: A paused queue keeps taking messages but hands none out.
+      responses:
+        "200": { description: "The queue state.", content: { application/json: { schema: { $ref: "#/components/schemas/QueueState" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/agents/{agentId}/queue/resume:
+    parameters: [{ $ref: "#/components/parameters/agentId" }]
+    post:
+      operationId: resumeQueue
+      tags: [Messages and queues]
+      summary: Resume the agent's queue
+      responses:
+        "200": { description: "The queue state.", content: { application/json: { schema: { $ref: "#/components/schemas/QueueState" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/agents/{agentId}/queue/claim:
+    parameters: [{ $ref: "#/components/parameters/agentId" }]
+    post:
+      operationId: claimNextMessage
+      tags: [Messages and queues]
+      summary: Take the next queued message (FIFO)
+      description: |
+        Marks the oldest queued message `delivered` and returns it. Concurrent claims never return
+        the same message (PostgreSQL uses `FOR UPDATE SKIP LOCKED`). Answers 204 when the queue is
+        empty or paused.
+      responses:
+        "200": { description: "The claimed message.", content: { application/json: { schema: { $ref: "#/components/schemas/Message" } } } }
+        "204": { description: "Nothing to claim." }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/channels:
+    get:
+      operationId: listChannels
+      tags: [Channels]
+      summary: List channels
+      parameters:
+        - $ref: "#/components/parameters/limit"
+        - $ref: "#/components/parameters/cursor"
+        - { name: archived, in: query, schema: { type: string, enum: ["false", "true", "all"], default: "false" } }
+      responses:
+        "200": { description: "A page of channels.", content: { application/json: { schema: { $ref: "#/components/schemas/ChannelPage" } } } }
+    post:
+      operationId: createChannel
+      tags: [Channels]
+      summary: Create a channel
+      description: The lead agent is added to the members when it is not already one.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChannelCreate" }
+            example: { name: launch, title: Launch plan, memberAgentIds: [0193a9b2-6f1e-7c3d-9a51-2c0f8e7d4b10], leadAgentId: null }
+      responses:
+        "201": { description: "The new channel.", content: { application/json: { schema: { $ref: "#/components/schemas/Channel" } } } }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/v1/channels/{channelId}:
+    parameters: [{ $ref: "#/components/parameters/channelId" }]
+    get:
+      operationId: getChannel
+      tags: [Channels]
+      summary: Get a channel
+      responses:
+        "200": { description: "The channel.", content: { application/json: { schema: { $ref: "#/components/schemas/Channel" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      operationId: updateChannel
+      tags: [Channels]
+      summary: Update a channel
+      description: Send `revision` to update only if nobody changed the channel since you read it (409 otherwise).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChannelUpdate" }
+            example: { title: Launch v2, revision: 1 }
+      responses:
+        "200": { description: "The channel.", content: { application/json: { schema: { $ref: "#/components/schemas/Channel" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+    delete:
+      operationId: deleteChannel
+      tags: [Channels]
+      summary: Delete a channel with its messages and tasks
+      responses:
+        "204": { description: "Deleted." }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/channels/{channelId}/messages:
+    parameters: [{ $ref: "#/components/parameters/channelId" }]
+    get:
+      operationId: listChannelMessages
+      tags: [Channels]
+      summary: List channel messages in sequence order
+      parameters:
+        - $ref: "#/components/parameters/limit"
+        - { name: afterSequence, in: query, schema: { type: integer, minimum: 0, default: 0 }, description: "Return messages after this sequence. `nextCursor` is the sequence to pass next." }
+      responses:
+        "200": { description: "A page of messages.", content: { application/json: { schema: { $ref: "#/components/schemas/ChannelMessagePage" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      operationId: postChannelMessage
+      tags: [Channels]
+      summary: Post a message to a channel
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChannelMessageCreate" }
+            example: { authorKind: member, authorId: me, authorName: Music Dose, text: Kick-off at 10:00 }
+      responses:
+        "201": { description: "The message with its sequence.", content: { application/json: { schema: { $ref: "#/components/schemas/ChannelMessage" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/v1/channels/{channelId}/tasks:
+    parameters: [{ $ref: "#/components/parameters/channelId" }]
+    get:
+      operationId: listChannelTasks
+      tags: [Channels]
+      summary: List channel tasks
+      parameters:
+        - $ref: "#/components/parameters/limit"
+        - $ref: "#/components/parameters/cursor"
+        - { name: state, in: query, schema: { $ref: "#/components/schemas/ChannelTaskState" } }
+      responses:
+        "200": { description: "A page of tasks.", content: { application/json: { schema: { $ref: "#/components/schemas/ChannelTaskPage" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      operationId: createChannelTask
+      tags: [Channels]
+      summary: Create a channel task
+      description: The owner must be a member of the channel.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChannelTaskCreate" }
+            example: { instruction: Write the release notes, expectedResult: A markdown file, ownerAgentId: null }
+      responses:
+        "201": { description: "The new task (state queued).", content: { application/json: { schema: { $ref: "#/components/schemas/ChannelTask" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/v1/channels/{channelId}/tasks/{taskId}:
+    parameters:
+      - $ref: "#/components/parameters/channelId"
+      - $ref: "#/components/parameters/taskId"
+    patch:
+      operationId: updateChannelTask
+      tags: [Channels]
+      summary: Update a channel task
+      description: Completed, failed and cancelled tasks cannot change state. `revision` works as on channels.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChannelTaskUpdate" }
+            example: { state: running, revision: 1 }
+      responses:
+        "200": { description: "The task.", content: { application/json: { schema: { $ref: "#/components/schemas/ChannelTask" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/attachments:
+    get:
+      operationId: listAttachments
+      tags: [Attachments]
+      summary: List attachment metadata
+      parameters:
+        - $ref: "#/components/parameters/limit"
+        - $ref: "#/components/parameters/cursor"
+        - { name: ownerKind, in: query, schema: { $ref: "#/components/schemas/AttachmentOwnerKind" } }
+        - { name: ownerId, in: query, schema: { type: string } }
+      responses:
+        "200": { description: "A page of attachments.", content: { application/json: { schema: { $ref: "#/components/schemas/AttachmentPage" } } } }
+    post:
+      operationId: createAttachment
+      tags: [Attachments]
+      summary: Record a file's metadata
+      description: Stores metadata only (name, path, type, size, hash); the file itself stays where it is.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AttachmentCreate" }
+            example: { ownerKind: agent, ownerId: 0193a9b2-6f1e-7c3d-9a51-2c0f8e7d4b10, name: report.pdf, path: /data/report.pdf, mimeType: application/pdf, sizeBytes: 1234 }
+      responses:
+        "201": { description: "The attachment.", content: { application/json: { schema: { $ref: "#/components/schemas/Attachment" } } } }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/attachments/{attachmentId}:
+    parameters: [{ name: attachmentId, in: path, required: true, schema: { type: string } }]
+    get:
+      operationId: getAttachment
+      tags: [Attachments]
+      summary: Get attachment metadata
+      responses:
+        "200": { description: "The attachment.", content: { application/json: { schema: { $ref: "#/components/schemas/Attachment" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      operationId: deleteAttachment
+      tags: [Attachments]
+      summary: Delete attachment metadata
+      responses:
+        "204": { description: "Deleted." }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Required only when the server has API_TOKEN set.
+  parameters:
+    limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+    cursor: { name: cursor, in: query, schema: { type: string }, description: "The nextCursor of the previous page." }
+    agentId: { name: agentId, in: path, required: true, schema: { type: string } }
+    taskId: { name: taskId, in: path, required: true, schema: { type: string } }
+    channelId: { name: channelId, in: path, required: true, schema: { type: string } }
+  responses:
+    Unauthorized:
+      description: Missing or wrong bearer token.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: { code: unauthorized, message: "send a valid Authorization: Bearer token" } }
+    NotFound:
+      description: The resource does not exist.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: { code: not_found, message: agent 123 was not found } }
+    Conflict:
+      description: A uniqueness, revision or state rule stops the change.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: { code: conflict, message: "channel 1 is at revision 3, not 2" } }
+    ValidationFailed:
+      description: The body or query is not valid.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example:
+            error:
+              code: validation_failed
+              message: the request body is not valid
+              details: [{ path: body.name, message: "Too small: expected string to have >=1 characters" }]
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum: [bad_request, validation_failed, unauthorized, not_found, method_not_allowed, conflict, payload_too_large, unsupported_media_type, service_unavailable, internal]
+            message: { type: string }
+            details:
+              type: array
+              items: { type: object, required: [path, message], properties: { path: { type: string }, message: { type: string } } }
+    Health:
+      type: object
+      required: [status, database]
+      properties:
+        status: { type: string, enum: [ok, error] }
+        database:
+          type: object
+          properties:
+            dialect: { type: string, enum: [postgres, sqlite] }
+            reachable: { type: boolean }
+            latencyMs: { type: number }
+            schemaVersion: { type: integer }
+        uptimeSeconds: { type: integer }
+    ProviderId:
+      type: string
+      pattern: "^[a-z][a-z0-9-]{0,63}$"
+      description: codex, claude, grok, opencode, gemini (antigravity), cursor, cline, kimi, devin, copilot, mistral, hermes, acp, or a custom ACP provider id.
+      examples: [codex]
+    Timestamp: { type: string, format: date-time }
+    NullableTimestamp: { type: [string, "null"], format: date-time }
+    Agent:
+      type: object
+      required: [id, name, title, description, provider, model, reasoningEffort, instructions, workspacePath, archived, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        name: { type: string, description: "Unique." }
+        title: { type: string }
+        description: { type: string }
+        provider: { $ref: "#/components/schemas/ProviderId" }
+        model: { type: string }
+        reasoningEffort: { type: [string, "null"] }
+        instructions: { type: string }
+        workspacePath: { type: string }
+        archived: { type: boolean }
+        createdAt: { $ref: "#/components/schemas/Timestamp" }
+        updatedAt: { $ref: "#/components/schemas/Timestamp" }
+    AgentCreate:
+      type: object
+      additionalProperties: false
+      required: [name, provider, model]
+      properties:
+        id: { type: string, description: "Optional client id; a UUIDv7 otherwise." }
+        name: { type: string, minLength: 1, maxLength: 80 }
+        title: { type: string, maxLength: 200, default: "" }
+        description: { type: string, maxLength: 2000, default: "" }
+        provider: { $ref: "#/components/schemas/ProviderId" }
+        model: { type: string, minLength: 1, maxLength: 200 }
+        reasoningEffort: { type: [string, "null"], default: null }
+        instructions: { type: string, maxLength: 100000, default: "" }
+        workspacePath: { type: string, maxLength: 4096, default: "" }
+    AgentUpdate:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1, maxLength: 80 }
+        title: { type: string }
+        description: { type: string }
+        provider: { $ref: "#/components/schemas/ProviderId" }
+        model: { type: string }
+        reasoningEffort: { type: [string, "null"] }
+        instructions: { type: string }
+        workspacePath: { type: string }
+        archived: { type: boolean }
+    AgentPage:
+      type: object
+      required: [data, nextCursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/Agent" } }
+        nextCursor: { type: [string, "null"] }
+    AgentTask:
+      type: object
+      required: [id, agentId, origin, title, outcome, error, closed, createdAt, updatedAt, closedAt]
+      properties:
+        id: { type: string }
+        agentId: { type: string }
+        origin: { type: string, enum: [user, agent] }
+        title: { type: string }
+        outcome: { type: [string, "null"], enum: [completed, failed, interrupted, null] }
+        error: { type: [string, "null"] }
+        closed: { type: boolean }
+        createdAt: { $ref: "#/components/schemas/Timestamp" }
+        updatedAt: { $ref: "#/components/schemas/Timestamp" }
+        closedAt: { $ref: "#/components/schemas/NullableTimestamp" }
+    AgentTaskCreate:
+      type: object
+      additionalProperties: false
+      required: [title]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 200 }
+        origin: { type: string, enum: [user, agent], default: user }
+    AgentTaskUpdate:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        title: { type: string, minLength: 1, maxLength: 200 }
+        outcome: { type: [string, "null"], enum: [completed, failed, interrupted, null] }
+        error: { type: [string, "null"] }
+    AgentTaskPage:
+      type: object
+      required: [data, nextCursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/AgentTask" } }
+        nextCursor: { type: [string, "null"] }
+    MessageStatus: { type: string, enum: [queued, delivered, completed, failed, cancelled] }
+    Message:
+      type: object
+      required: [id, recipientAgentId, senderKind, senderAgentId, taskId, replyToMessageId, text, status, error, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        recipientAgentId: { type: string }
+        senderKind: { type: string, enum: [user, agent, system] }
+        senderAgentId: { type: [string, "null"] }
+        taskId: { type: [string, "null"] }
+        replyToMessageId: { type: [string, "null"] }
+        text: { type: string }
+        status: { $ref: "#/components/schemas/MessageStatus" }
+        error: { type: [string, "null"] }
+        createdAt: { $ref: "#/components/schemas/Timestamp" }
+        updatedAt: { $ref: "#/components/schemas/Timestamp" }
+    MessageSend:
+      type: object
+      additionalProperties: false
+      required: [recipientAgentIds, text]
+      properties:
+        recipientAgentIds: { type: array, minItems: 1, maxItems: 50, items: { type: string } }
+        senderKind: { type: string, enum: [user, agent, system], default: user }
+        senderAgentId: { type: [string, "null"], description: "Required when senderKind is agent, and only then." }
+        taskId: { type: [string, "null"], description: "An open agent task." }
+        replyToMessageId: { type: [string, "null"] }
+        text: { type: string, minLength: 1, maxLength: 100000 }
+    MessageStatusUpdate:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: { type: string, enum: [delivered, completed, failed, cancelled] }
+        error: { type: [string, "null"] }
+    MessagePage:
+      type: object
+      required: [data, nextCursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/Message" } }
+        nextCursor: { type: [string, "null"] }
+    QueueState:
+      type: object
+      required: [agentId, paused, queued, updatedAt]
+      properties:
+        agentId: { type: string }
+        paused: { type: boolean }
+        queued: { type: integer, description: "Messages waiting." }
+        updatedAt: { $ref: "#/components/schemas/NullableTimestamp" }
+    Channel:
+      type: object
+      required: [id, name, title, instructions, memberAgentIds, leadAgentId, archived, revision, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        name: { type: string, description: "Unique." }
+        title: { type: string }
+        instructions: { type: string }
+        memberAgentIds: { type: array, items: { type: string } }
+        leadAgentId: { type: [string, "null"] }
+        archived: { type: boolean }
+        revision: { type: integer, description: "Goes up by one on every update." }
+        createdAt: { $ref: "#/components/schemas/Timestamp" }
+        updatedAt: { $ref: "#/components/schemas/Timestamp" }
+    ChannelCreate:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        id: { type: string }
+        name: { type: string, minLength: 1, maxLength: 80 }
+        title: { type: string, default: "" }
+        instructions: { type: string, default: "" }
+        memberAgentIds: { type: array, items: { type: string }, default: [] }
+        leadAgentId: { type: [string, "null"], default: null }
+    ChannelUpdate:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string }
+        title: { type: string }
+        instructions: { type: string }
+        memberAgentIds: { type: array, items: { type: string } }
+        leadAgentId: { type: [string, "null"] }
+        archived: { type: boolean }
+        revision: { type: integer, minimum: 1 }
+    ChannelPage:
+      type: object
+      required: [data, nextCursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/Channel" } }
+        nextCursor: { type: [string, "null"] }
+    ChannelMessage:
+      type: object
+      required: [id, channelId, sequence, author, taskId, text, createdAt]
+      properties:
+        id: { type: string }
+        channelId: { type: string }
+        sequence: { type: integer, description: "1, 2, 3... per channel." }
+        author:
+          type: object
+          required: [kind, id, name]
+          properties:
+            kind: { type: string, enum: [member, agent, coordinator] }
+            id: { type: string }
+            name: { type: string }
+        taskId: { type: [string, "null"] }
+        text: { type: string }
+        createdAt: { $ref: "#/components/schemas/Timestamp" }
+    ChannelMessageCreate:
+      type: object
+      additionalProperties: false
+      required: [authorId, authorName, text]
+      properties:
+        authorKind: { type: string, enum: [member, agent, coordinator], default: member }
+        authorId: { type: string }
+        authorName: { type: string }
+        taskId: { type: [string, "null"], description: "A task of the same channel." }
+        text: { type: string, minLength: 1 }
+    ChannelMessagePage:
+      type: object
+      required: [data, nextCursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/ChannelMessage" } }
+        nextCursor: { type: [string, "null"], description: "The afterSequence value for the next page." }
+    ChannelTaskState: { type: string, enum: [queued, running, waiting, paused, completed, failed, cancelled] }
+    ChannelTask:
+      type: object
+      required: [id, channelId, parentTaskId, ownerAgentId, instruction, expectedResult, state, error, revision, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        channelId: { type: string }
+        parentTaskId: { type: [string, "null"] }
+        ownerAgentId: { type: [string, "null"] }
+        instruction: { type: string }
+        expectedResult: { type: string }
+        state: { $ref: "#/components/schemas/ChannelTaskState" }
+        error: { type: [string, "null"] }
+        revision: { type: integer }
+        createdAt: { $ref: "#/components/schemas/Timestamp" }
+        updatedAt: { $ref: "#/components/schemas/Timestamp" }
+    ChannelTaskCreate:
+      type: object
+      additionalProperties: false
+      required: [instruction]
+      properties:
+        instruction: { type: string, minLength: 1 }
+        expectedResult: { type: string, default: "" }
+        ownerAgentId: { type: [string, "null"], default: null }
+        parentTaskId: { type: [string, "null"], default: null }
+    ChannelTaskUpdate:
+      type: object
+      additionalProperties: false
+      properties:
+        state: { $ref: "#/components/schemas/ChannelTaskState" }
+        ownerAgentId: { type: [string, "null"] }
+        instruction: { type: string }
+        expectedResult: { type: string }
+        error: { type: [string, "null"] }
+        revision: { type: integer, minimum: 1 }
+    ChannelTaskPage:
+      type: object
+      required: [data, nextCursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/ChannelTask" } }
+        nextCursor: { type: [string, "null"] }
+    AttachmentOwnerKind: { type: string, enum: [agent, channel, message, channel_message, task] }
+    Attachment:
+      type: object
+      required: [id, ownerKind, ownerId, name, path, mimeType, sizeBytes, sha256, createdAt]
+      properties:
+        id: { type: string }
+        ownerKind: { $ref: "#/components/schemas/AttachmentOwnerKind" }
+        ownerId: { type: string }
+        name: { type: string }
+        path: { type: string }
+        mimeType: { type: [string, "null"] }
+        sizeBytes: { type: [integer, "null"] }
+        sha256: { type: [string, "null"] }
+        createdAt: { $ref: "#/components/schemas/Timestamp" }
+    AttachmentCreate:
+      type: object
+      additionalProperties: false
+      required: [ownerKind, ownerId, name, path]
+      properties:
+        ownerKind: { $ref: "#/components/schemas/AttachmentOwnerKind" }
+        ownerId: { type: string }
+        name: { type: string, maxLength: 255 }
+        path: { type: string, maxLength: 4096 }
+        mimeType: { type: [string, "null"] }
+        sizeBytes: { type: [integer, "null"], minimum: 0 }
+        sha256: { type: [string, "null"], pattern: "^[a-f0-9]{64}$" }
+    AttachmentPage:
+      type: object
+      required: [data, nextCursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/Attachment" } }
+        nextCursor: { type: [string, "null"] }
